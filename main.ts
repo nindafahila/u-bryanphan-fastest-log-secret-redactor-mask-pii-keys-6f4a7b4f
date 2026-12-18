@@ -1,72 +1,71 @@
-// Fastest Log Secret Redactor entry.
+// Fastest Log Secret Redactor.
 //
-// The brief defines the transform as three global regex replacements
-// in a fixed order: API keys, then emails, then card numbers, each
-// pass reading the previous pass's output.  This program reproduces
-// exactly those semantics, byte for byte, with two speed ideas:
+// The brief fixes the transform as three global replacements in
+// order -- API keys, emails, card numbers -- each pass reading the
+// previous pass's output. This program keeps those exact semantics
+// byte for byte, with two speed ideas:
 //
-//   * The log is handled as a latin1 string, one byte per character.
-//     Every pattern character is ASCII and the input is valid UTF-8,
-//     so non-ASCII bytes pass through untouched while all scanning
-//     stays on cheap one-byte strings.
-//   * The email pass is a hand-written scan anchored on '@' instead
-//     of the regex, whose domain part backtracks heavily on log text
-//     full of dotted hostnames.  The scan below is equivalent: the
-//     local part is the maximal run of local characters ending at
-//     the '@' (greedy matching cannot give any of it back, because
-//     the next character must be '@'), and the domain ends at the
-//     rightmost dot that still has a domain character before it and
-//     at least two letters after it, which is where regex
-//     backtracking from the greedy domain run lands.
+//   * Work on a latin1 string, one byte per character. Every
+//     pattern character is ASCII and the input is valid UTF-8, so
+//     non-ASCII bytes flow through untouched while scanning stays
+//     on cheap one-byte strings.
+//   * Replace the email regex with a hand scan anchored on '@',
+//     because the regex domain part backtracks badly on log text
+//     full of dotted hostnames. The scan is equivalent: the local
+//     part is the longest run of local characters ending at '@'
+//     (greedy matching gives none of it back, since '@' must
+//     follow), and the domain ends at the rightmost dot that has a
+//     domain character before it and two or more letters after it,
+//     exactly where regex backtracking from the greedy run lands.
 import { chmodSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-const KEY_RE = /[sp]k_[-\w]{12,}|mfk_[-\w]{12,}/g;
-const CARD_RE = /\b\d{4}[- ]?\d{4}[- ]?\d{4}[- ]?\d{4}\b/g;
+const KEY_PATTERN = /[sp]k_[-\w]{12,}|mfk_[-\w]{12,}/g;
+const CARD_PATTERN = /\b\d{4}[- ]?\d{4}[- ]?\d{4}[- ]?\d{4}\b/g;
 
-// Character-class tables indexed by byte value.
-const LOCAL = new Uint8Array(256);
-const DOMAIN = new Uint8Array(256);
-const LETTER = new Uint8Array(256);
-for (let c = 48; c <= 57; c++) { LOCAL[c] = 1; DOMAIN[c] = 1; }
-for (let c = 65; c <= 90; c++) { LOCAL[c] = 1; DOMAIN[c] = 1; LETTER[c] = 1; }
-for (let c = 97; c <= 122; c++) { LOCAL[c] = 1; DOMAIN[c] = 1; LETTER[c] = 1; }
-for (const ch of '._%+-') LOCAL[ch.charCodeAt(0)] = 1;
-DOMAIN[45] = 1; // '-'
-DOMAIN[46] = 1; // '.'
+// Byte-indexed character-class tables for the email scan.
+const IS_LOCAL = new Uint8Array(256);
+const IS_DOMAIN = new Uint8Array(256);
+const IS_LETTER = new Uint8Array(256);
+for (let c = 48; c <= 57; c++) { IS_LOCAL[c] = 1; IS_DOMAIN[c] = 1; }
+for (let c = 65; c <= 90; c++) { IS_LOCAL[c] = 1; IS_DOMAIN[c] = 1; IS_LETTER[c] = 1; }
+for (let c = 97; c <= 122; c++) { IS_LOCAL[c] = 1; IS_DOMAIN[c] = 1; IS_LETTER[c] = 1; }
+for (const ch of '._%+-') IS_LOCAL[ch.charCodeAt(0)] = 1;
+IS_DOMAIN[45] = 1; // '-'
+IS_DOMAIN[46] = 1; // '.'
 
 function maskEmails(text) {
-  const parts = [];
-  let copied = 0; // text[0..copied) is already emitted
-  let search = 0; // matches must start at or after here
+  const chunks = [];
+  let emitted = 0; // text[0..emitted) is already in chunks
+  let searchFrom = 0; // next match must start at or after here
   for (;;) {
-    const at = text.indexOf('@', search);
+    const at = text.indexOf('@', searchFrom);
     if (at < 0) break;
-    // Local part: maximal run of local characters ending at the '@',
-    // never reaching back into already-emitted text.
+    // Local part: longest local-character run ending at '@',
+    // never reaching back into text already emitted.
     let start = at;
-    while (start > copied && LOCAL[text.charCodeAt(start - 1)]) start--;
-    if (start === at) { search = at + 1; continue; }
-    // Domain run: maximal stretch of domain characters after '@'.
+    while (start > emitted && IS_LOCAL[text.charCodeAt(start - 1)]) start--;
+    if (start === at) { searchFrom = at + 1; continue; }
+    // Domain run: longest domain-character stretch after '@'.
     let runEnd = at + 1;
-    while (runEnd < text.length && DOMAIN[text.charCodeAt(runEnd)]) runEnd++;
-    // Rightmost usable dot inside the run.
+    while (runEnd < text.length && IS_DOMAIN[text.charCodeAt(runEnd)]) runEnd++;
+    // Rightmost usable dot inside that run.
     let end = -1;
     for (let dot = runEnd - 1; dot > at + 1; dot--) {
       if (text.charCodeAt(dot) !== 46) continue;
       let letters = 0;
       while (dot + 1 + letters < runEnd &&
-             LETTER[text.charCodeAt(dot + 1 + letters)]) letters++;
+             IS_LETTER[text.charCodeAt(dot + 1 + letters)]) letters++;
       if (letters >= 2) { end = dot + 1 + letters; break; }
     }
-    if (end < 0) { search = at + 1; continue; }
-    parts.push(text.slice(copied, start), '[EMAIL]');
-    copied = end;
-    search = end;
+    if (end < 0) { searchFrom = at + 1; continue; }
+    chunks.push(text.slice(emitted, start), '[EMAIL]');
+    emitted = end;
+    searchFrom = end;
   }
-  if (copied === 0) return text;
-  parts.push(text.slice(copied));
-  return parts.join('');
+  if (emitted === 0) return text;
+  chunks.push(text.slice(emitted));
+  return chunks.join('');
 }
 
 function main() {
@@ -74,8 +73,10 @@ function main() {
   const outDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
   const name = readdirSync(inDir).find((f) => f.endsWith('.in'));
   const raw = readFileSync(join(inDir, name), 'latin1');
-  const noKeys = raw.replace(KEY_RE, '[KEY]');
-  const masked = maskEmails(noKeys).replace(CARD_RE, '[CARD]');
+  // Pass order is part of the spec: keys, then emails, then cards.
+  const withoutKeys = raw.replace(KEY_PATTERN, '[KEY]');
+  const withoutEmails = maskEmails(withoutKeys);
+  const masked = withoutEmails.replace(CARD_PATTERN, '[CARD]');
   const outPath = join(outDir, name.slice(0, -3) + '.out');
   writeFileSync(outPath, masked, 'latin1');
   chmodSync(outPath, 0o644);
